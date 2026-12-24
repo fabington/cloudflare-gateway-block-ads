@@ -1,11 +1,12 @@
 #!/bin/bash
+set -o pipefail
 
 # Replace these variables with your actual Cloudflare API token and account ID
 API_TOKEN="$API_TOKEN"
 ACCOUNT_ID="$ACCOUNT_ID"
 PREFIX="Block ads"
 MAX_LIST_SIZE=1000
-MAX_LISTS=350
+MAX_LISTS=100  # ліміт Cloudflare Zero Trust Free
 MAX_RETRIES=10
 
 # Define error function
@@ -22,9 +23,9 @@ function silent_error() {
     exit 0
 }
 
-# Download and parse AdGuard DNS filter for DOMAINS safely
-echo "Downloading AdGuard list for domains..."
-curl -sSfL --retry "$MAX_RETRIES" --retry-all-errors "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt" | \
+# Download and parse OISD small (варіант 2: D = 125 000 не вміщується у 100 списків)
+echo "Downloading OISD small list..."
+curl -sSfL --retry "$MAX_RETRIES" --retry-all-errors "https://small.oisd.nl/domainswild2" | \
     tr -d '\r' | \
     grep -vE '^[[:space:]]*[!#@]' | \
     sed 's/\$.*//g' | \
@@ -41,7 +42,7 @@ curl -sSfL --retry "$MAX_RETRIES" --retry-all-errors "https://adguardteam.github
     grep -vE '[.-]$' | \
     grep -vE '\.\.' | \
     grep -vE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | \
-    sort -u > adguard_domains.txt || silent_error "Failed to download the domains list"
+    sort -u > adguard_domains.txt || error "Failed to download the domains list"
 
 echo "Clean domains remaining: $(wc -l < adguard_domains.txt)"
 
@@ -78,7 +79,7 @@ current_lists_count=$(echo "${current_lists}" | jq -r --arg PREFIX "${PREFIX}" '
 current_lists_count_without_prefix=$(echo "${current_lists}" | jq -r --arg PREFIX "${PREFIX}" 'if (.result | length > 0) then .result | map(select(.name | contains($PREFIX) | not)) | length else 0 end') || error "Failed to count current lists without prefix"
 
 # Ensure total_lists name is less than or equal to $MAX_LISTS - current_lists_count_without_prefix
-[[ ${total_lists} -le $((MAX_LISTS - current_lists_count_without_prefix)) ]] || error "The number of lists required (${total_lists}) is greater than the maximum allowed (${MAX_LISTS - current_lists_count_without_prefix})"
+[[ ${total_lists} -le $((MAX_LISTS - current_lists_count_without_prefix)) ]] || error "The number of lists required (${total_lists}) is greater than the maximum allowed ($((MAX_LISTS - current_lists_count_without_prefix)))"
 
 # Split lists into chunks of $MAX_LIST_SIZE
 split -l ${MAX_LIST_SIZE} adguard_domains.txt adguard_domains.txt. || error "Failed to split the domains list"
@@ -176,48 +177,6 @@ for file in "${chunked_lists[@]}"; do
     # Increment list counter
     list_counter=$((list_counter + 1))
 done
-
-# --- OPTIONAL: EXTRACT AND CREATE IP LISTS ---
-echo "Extracting IP addresses..."
-curl -sSfL --retry "$MAX_RETRIES" --retry-all-errors "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt" | \
-    tr -d '\r' | \
-    grep -vE '^[[:space:]]*[!#@]' | \
-    sed 's/\$.*//g' | \
-    grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | \
-    sort -u > adguard_ips.txt
-
-ip_total_lines=$(wc -l < adguard_ips.txt)
-echo "Clean IPs remaining: ${ip_total_lines}"
-
-if [[ ${ip_total_lines} -gt 0 ]]; then
-    split -l 500 adguard_ips.txt adguard_ips.txt.
-    ip_counter=1
-    for ip_file in adguard_ips.txt.*; do
-        ip_formatted_counter=$(printf "%03d" "$ip_counter")
-        echo "Creating IP list ${ip_formatted_counter}..."
-        
-        jq -R -s --arg PREFIX "${PREFIX} IP - ${ip_formatted_counter}" '
-            split("\n") | 
-            map(sub("\r$"; "") | sub("^[[:space:]]+"; "") | sub("[[:space:]]+$"; "")) |
-            map(select(length > 0) | { "value": . }) as $items |
-            { "name": $PREFIX, "type": "IP", "items": $items }
-        ' < "${ip_file}" > ip_payload.json
-
-        ip_response=$(curl -sSL --retry "$MAX_RETRIES" --retry-all-errors -X POST "https://api.cloudflare.com/client/v4/accounts/${ACCOUNT_ID}/gateway/lists" \
-            -H "Authorization: Bearer ${API_TOKEN}" \
-            -H "Content-Type: application/json" \
-            --data @ip_payload.json)
-
-        if echo "$ip_response" | jq -e '.success' > /dev/null; then
-            used_list_ids+=("$(echo "$ip_response" | jq -r '.result.id')")
-        else
-            echo "Cloudflare IP Error Response: $ip_response"
-        fi
-
-        rm -f "${ip_file}" ip_payload.json
-        ip_counter=$((ip_counter + 1))
-    done
-fi
 
 # Ensure policy called exactly $PREFIX exists, else create it
 policy_id=$(echo "${current_policies}" | jq -r --arg PREFIX "${PREFIX}" '.result | map(select(.name == $PREFIX)) | .[0].id') || error "Failed to get policy ID"
